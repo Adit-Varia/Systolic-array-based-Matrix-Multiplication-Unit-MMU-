@@ -1,0 +1,424 @@
+`timescale 1ns / 1ps
+
+// ============================================================
+//  TOP LEVEL
+// ============================================================
+
+module top #(
+    parameter N        = 4,
+    parameter DW       = 8,
+    parameter AW       = 32,
+    parameter IMG_N    = 4,
+    parameter IMG_SIZE = IMG_N * IMG_N,
+    parameter POOL_OUT = (IMG_N/2) * (IMG_N/2)
+)(
+    input  wire clk,
+    input  wire reset,
+    input  wire start,
+    input  wire [N*N*DW-1:0]   mmu_a,
+    input  wire [N*N*DW-1:0]   mmu_b,
+    output wire [7:0]           digit_out,
+    output wire                 NN_done
+);
+
+    wire [N*N*DW-1:0]      mmu_y;
+    wire                   mmu_done;
+    wire [IMG_SIZE*DW-1:0] img_flat;
+    wire                   pool_enable;
+
+    reg mmu_load;
+    always @(posedge clk) begin
+        if (reset) mmu_load <= 1'b0;
+        else       mmu_load <= start;
+    end
+
+    mmu_ws #(.N(N), .DW(DW), .AW(AW)) u_mmu (
+        .a     (mmu_a),
+        .b     (mmu_b),
+        .clk   (clk),
+        .reset (reset),
+        .load  (mmu_load),
+        .y     (mmu_y),
+        .done  (mmu_done)
+    );
+
+    mmu_to_pool_bridge #(.N(N), .DW(DW), .IMG_SIZE(IMG_SIZE)) u_bridge (
+        .clk        (clk),
+        .reset      (reset),
+        .mmu_y      (mmu_y),
+        .mmu_done   (mmu_done),
+        .img_flat   (img_flat),
+        .pool_enable(pool_enable)
+    );
+
+    neural_network #(.N(IMG_N), .IMG_SIZE(IMG_SIZE), .POOL_OUT(POOL_OUT)) u_nn (
+        .clk      (clk),
+        .enable   (pool_enable),
+        .reset    (reset),
+        .img_flat (img_flat),
+        .digit_out(digit_out),
+        .NN_done  (NN_done)
+    );
+
+endmodule
+
+
+// ============================================================
+//  MMU TO POOL BRIDGE
+// ============================================================
+
+module mmu_to_pool_bridge #(
+    parameter N        = 4,
+    parameter DW       = 8,
+    parameter IMG_SIZE = 16
+)(
+    input  wire                   clk,
+    input  wire                   reset,
+    input  wire [N*N*DW-1:0]      mmu_y,
+    input  wire                   mmu_done,
+    output reg  [IMG_SIZE*DW-1:0] img_flat,
+    output reg                    pool_enable
+);
+
+always @(posedge clk) begin
+    if (reset) begin
+        pool_enable <= 1'b0;
+        img_flat    <= {IMG_SIZE*DW{1'b0}};
+    end
+    else begin
+        pool_enable <= 1'b0;
+        if (mmu_done) begin
+            img_flat             <= {IMG_SIZE*DW{1'b0}};
+            img_flat[N*N*DW-1:0] <= mmu_y;
+            pool_enable          <= 1'b1;
+        end
+    end
+end
+
+endmodule
+
+
+// ============================================================
+//  NEURAL NETWORK
+// ============================================================
+
+
+module neural_network #(
+    parameter N        = 4,
+    parameter IMG_SIZE = N*N,
+    parameter POOL_OUT = (N/2)*(N/2)
+)(
+    input  wire                  clk,
+    input  wire                  enable,
+    input  wire                  reset,
+    input  wire [IMG_SIZE*8-1:0] img_flat,
+    output wire [7:0]            digit_out,
+    output wire                  NN_done
+);
+
+    // ---- unpack flat bus ----
+    wire [7:0] img [0:IMG_SIZE-1];
+    genvar k;
+    generate
+        for (k = 0; k < IMG_SIZE; k = k + 1) begin : unpack_img
+            assign img[k] = img_flat[8*k +: 8];
+        end
+    endgenerate
+
+    // -------------------------------------------------------
+    //  STAGE 1 : AVERAGE POOLING
+    // -------------------------------------------------------
+    reg  pool_enable;
+
+    // Row/col counters for the OUTPUT feature map (0 .. N/2-1)
+    reg [31:0] pool_out_row;
+    reg [31:0] pool_out_col;
+    reg [31:0] pool_final_addr;
+
+    // Input addresses - purely combinational from row/col counters
+    wire [31:0] pool_in1_addr = (2*pool_out_row    ) * N + (2*pool_out_col    );
+    wire [31:0] pool_in2_addr = (2*pool_out_row    ) * N + (2*pool_out_col + 1);
+    wire [31:0] pool_in3_addr = (2*pool_out_row + 1) * N + (2*pool_out_col    );
+    wire [31:0] pool_in4_addr = (2*pool_out_row + 1) * N + (2*pool_out_col + 1);
+
+    wire signed [7:0] pool_in1 = img[pool_in1_addr];
+    wire signed [7:0] pool_in2 = img[pool_in2_addr];
+    wire signed [7:0] pool_in3 = img[pool_in3_addr];
+    wire signed [7:0] pool_in4 = img[pool_in4_addr];
+
+    // pool_final is now a wire (combinational output of avg_pooling)
+    wire signed [7:0] pool_final;
+    wire              finished_pool;   // = pool_enable (combinational)
+
+    reg signed [15:0] pool [0:POOL_OUT-1];
+
+    avg_pooling AvgPooling (
+        .enable  (pool_enable),
+        .in1     (pool_in1),
+        .in2     (pool_in2),
+        .in3     (pool_in3),
+        .in4     (pool_in4),
+        .pool_out(pool_final),
+        .finished(finished_pool)
+    );
+
+    // -------------------------------------------------------
+    //  STAGE 2 : RELU  (also combinational - no extra delay)
+    // -------------------------------------------------------
+    wire signed [31:0] relu_data_in  = {{24{pool_final[7]}}, pool_final};
+    wire signed [15:0] relu_data_out;
+
+    relu #(.WIDTH(8)) u_relu (
+        .data_in (relu_data_in),
+        .data_out(relu_data_out)
+    );
+
+    reg signed [15:0] relu_out [0:POOL_OUT-1];
+
+    reg  pool_done;
+    integer idx;
+
+
+    always @(posedge clk) begin
+        if (reset) begin
+            pool_out_row    <= 0;
+            pool_out_col    <= 0;
+            pool_final_addr <= 0;
+            pool_enable     <= 1'b0;
+            pool_done       <= 1'b0;
+            for (idx = 0; idx < POOL_OUT; idx = idx + 1) begin
+                pool[idx]     <= 16'd0;
+                relu_out[idx] <= 16'd0;
+            end
+        end
+        else begin
+            if (enable) begin
+                pool_enable     <= 1'b1;
+                pool_out_row    <= 0;
+                pool_out_col    <= 0;
+                pool_final_addr <= 0;
+                pool_done       <= 1'b0;
+            end
+
+
+            if (pool_enable) begin
+                // Register pool and relu results for current window
+                pool[pool_final_addr]     <= pool_final;
+                relu_out[pool_final_addr] <= relu_data_out;
+
+                if (pool_final_addr == POOL_OUT - 1) begin
+                    // All windows done
+                    pool_enable <= 1'b0;
+                    pool_done   <= 1'b1;
+                end
+                else begin
+                    pool_final_addr <= pool_final_addr + 1;
+
+                    // Advance to next output column; wrap and step row
+                    if (pool_out_col == (N/2) - 1) begin
+                        pool_out_col <= 0;
+                        pool_out_row <= pool_out_row + 1;
+                    end
+                    else begin
+                        pool_out_col <= pool_out_col + 1;
+                    end
+                end
+            end
+        end
+    end
+
+    assign digit_out = 8'd0;
+    assign NN_done   = pool_done;
+
+endmodule
+
+
+// ============================================================
+//  RELU
+// ============================================================
+module relu #(parameter WIDTH = 8)(
+    input  wire signed [4*WIDTH-1:0] data_in,
+    output wire signed [2*WIDTH-1:0] data_out
+);
+    assign data_out = (data_in > 0) ? data_in[2*WIDTH-1:0] : {(2*WIDTH){1'b0}};
+endmodule
+
+// ============================================================
+//MMU
+// ============================================================
+
+module mmu_ws #(
+    parameter N  = 4,
+    parameter DW = 8,
+    parameter AW = 32
+)(
+    input  wire [N*N*DW-1:0] a,
+    input  wire [N*N*DW-1:0] b,
+    input  wire clk,
+    input  wire reset,
+    input  wire load,
+    output reg  [N*N*DW-1:0] y,
+    output reg  done
+);
+
+localparam IDLE    = 2'd0;
+localparam LOAD    = 2'd1;
+localparam COMPUTE = 2'd2;
+localparam CNT_W   = 8;
+
+wire [DW-1:0] d_out   [0:N-1][0:N-1];
+wire [AW-1:0] acc_out [0:N-1][0:N-1];
+wire [DW-1:0] wt_out  [0:N-1][0:N-1];
+
+reg [DW-1:0] a_matrix [0:N*N-1];
+reg [DW-1:0] b_matrix [0:N*N-1];
+reg [DW-1:0] y_matrix [0:N*N-1];
+reg [DW-1:0] skew     [0:N-1][0:N-1];
+
+reg [1:0]       state;
+reg [CNT_W-1:0] cycle_cnt;
+
+wire mac_enable = (state == COMPUTE);
+
+genvar gi, gj;
+generate
+    for (gi = 0; gi < N; gi = gi + 1) begin : mac_row
+        for (gj = 0; gj < N; gj = gj + 1) begin : mac_col
+            mac #(.DW(DW), .AW(AW)) u_mac (
+                .data_in   (gj == 0 ? skew[gi][gi] : d_out[gi][gj-1]),
+                .weight_in (b_matrix[gi*N + gj]),
+                .acc_in    (gi == 0 ? {AW{1'b0}} : acc_out[gi-1][gj]),
+                .clk       (clk),
+                .reset     (reset),
+                .control   (mac_enable),
+                .acc_out   (acc_out[gi][gj]),
+                .data_out  (d_out[gi][gj]),
+                .weight_out(wt_out[gi][gj])
+            );
+        end
+    end
+endgenerate
+
+integer idx, ii, jj;
+
+always @(posedge clk) begin
+    if (reset) begin
+        state     <= IDLE;
+        cycle_cnt <= {CNT_W{1'b0}};
+        y         <= {(N*N*DW){1'b0}};
+        done      <= 1'b0;
+        for (idx = 0; idx < N*N; idx = idx + 1) begin
+            a_matrix[idx] <= {DW{1'b0}};
+            b_matrix[idx] <= {DW{1'b0}};
+            y_matrix[idx] <= {DW{1'b0}};
+        end
+        for (ii = 0; ii < N; ii = ii + 1)
+            for (jj = 0; jj < N; jj = jj + 1)
+                skew[ii][jj] <= {DW{1'b0}};
+    end
+    else begin
+        done <= 1'b0;
+
+        case (state)
+            IDLE: begin
+                if (load) begin
+                    state     <= LOAD;
+                    cycle_cnt <= {CNT_W{1'b0}};
+                end
+            end
+
+            LOAD: begin
+                for (idx = 0; idx < N*N; idx = idx + 1) begin
+                    a_matrix[idx] <= a[DW*idx +: DW];
+                    b_matrix[idx] <= b[DW*idx +: DW];
+                end
+                cycle_cnt <= {CNT_W{1'b0}};
+                state     <= COMPUTE;
+            end
+
+            COMPUTE: begin
+                cycle_cnt <= cycle_cnt + 1'b1;
+
+                for (ii = 0; ii < N; ii = ii + 1) begin
+                    skew[ii][0] <= a_matrix[ii*N];
+                    for (jj = 1; jj < N; jj = jj + 1)
+                        skew[ii][jj] <= skew[ii][jj-1];
+                    for (jj = 0; jj < N-1; jj = jj + 1)
+                        a_matrix[ii*N + jj] <= a_matrix[ii*N + jj + 1];
+                    a_matrix[ii*N + N-1] <= {DW{1'b0}};
+                end
+
+                // FIX: jj*N+ii gives row-major storage
+                for (ii = 0; ii < N; ii = ii + 1)
+                    for (jj = 0; jj < N; jj = jj + 1)
+                        if (cycle_cnt == N + 1 + ii + jj)
+                            y_matrix[jj*N + ii] <= acc_out[N-1][jj][DW-1:0];
+
+                if (cycle_cnt == 3*N) begin
+                    for (idx = 0; idx < N*N; idx = idx + 1)
+                        y[DW*idx +: DW] <= y_matrix[idx];
+                    done <= 1'b1;
+                end
+
+                if (cycle_cnt == 3*N + 1)
+                    state <= IDLE;
+            end
+        endcase
+    end
+end
+
+endmodule
+
+
+// ============================================================
+//  MAC
+// ============================================================
+
+module mac #(
+    parameter DW = 8,
+    parameter AW = 32
+)(
+    input  wire [DW-1:0] data_in,
+    input  wire [DW-1:0] weight_in,
+    input  wire [AW-1:0] acc_in,
+    input  wire          clk,
+    input  wire          reset,
+    input  wire          control,
+    output reg  [AW-1:0] acc_out,
+    output reg  [DW-1:0] data_out,
+    output reg  [DW-1:0] weight_out
+);
+
+always @(posedge clk) begin
+    if (reset) begin
+        acc_out    <= {AW{1'b0}};
+        data_out   <= {DW{1'b0}};
+        weight_out <= {DW{1'b0}};
+    end
+    else if (control) begin
+        acc_out    <= acc_in + {{(AW-2*DW){1'b0}}, data_in * weight_in};
+        data_out   <= data_in;
+        weight_out <= weight_in;
+    end
+end
+
+endmodule
+
+
+// ============================================================
+//  AVG_POOLING  
+// ============================================================
+
+module avg_pooling (
+    input  wire              enable,
+    input  wire signed [7:0] in1,
+    input  wire signed [7:0] in2,
+    input  wire signed [7:0] in3,
+    input  wire signed [7:0] in4,
+    output wire signed [7:0] pool_out,
+    output wire              finished
+);
+    assign pool_out = (enable) ? ((in1 + in2 + in3 + in4) >>> 2) : 8'sd0;
+    assign finished = enable;
+
+endmodule
